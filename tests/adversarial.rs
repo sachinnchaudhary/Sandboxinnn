@@ -1,0 +1,147 @@
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::time::Duration;
+
+use sandboxinn::jail;
+use sandboxinn::types::{ExecReceipt, ExecRequest, ExitReason};
+
+fn run(argv: &[&str]) -> ExecReceipt {
+    let argv = argv.iter().map(|s| s.to_string()).collect();
+    jail::run(&ExecRequest { argv }).expect("sandbox failed to start")
+}
+
+fn sh(script: &str) -> ExecReceipt {
+    run(&["sh", "-c", script])
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+// ---- Normal use still works ----
+
+#[test]
+fn normal_command_works() {
+    let r = sh("echo hello; echo oops >&2; exit 3");
+    assert_eq!(r.reason, ExitReason::Exited(3));
+    assert_eq!(text(&r.stdout), "hello\n");
+    assert_eq!(text(&r.stderr), "oops\n");
+}
+
+#[test]
+fn empty_argv_is_an_error() {
+    assert!(jail::run(&ExecRequest { argv: vec![] }).is_err());
+}
+
+// ---- Step 2: isolation ----
+
+#[test]
+fn host_files_are_invisible() {
+    let r = sh("ls /");
+    assert_eq!(text(&r.stdout), "bin\ndev\nlib\nlib64\nproc\ntmp\nusr\n");
+}
+
+#[test]
+fn usr_is_read_only() {
+    let r = sh("touch /usr/pwned");
+    assert_ne!(r.reason, ExitReason::Exited(0));
+    assert!(text(&r.stderr).contains("Read-only file system"));
+}
+
+#[test]
+fn host_processes_are_invisible() {
+    let r = sh("ls -d /proc/[0-9]* | wc -l");
+    let count: u32 = text(&r.stdout).trim().parse().unwrap();
+    assert!(count <= 5, "sandbox sees {count} processes");
+}
+
+#[test]
+fn environment_is_clean() {
+    let r = sh("env"); // cargo sets many CARGO_* variables for us
+    assert!(!text(&r.stdout).contains("CARGO"), "{}", text(&r.stdout));
+}
+
+#[test]
+fn network_is_unreachable() {
+    let r = run(&["python3", "-c",
+        "import socket; socket.create_connection(('1.1.1.1', 53), 2)"]);
+    assert_eq!(r.reason, ExitReason::Exited(1));
+    assert!(text(&r.stderr).contains("Network is unreachable"));
+}
+
+// ---- Step 3: rlimits ----
+
+#[test]
+fn memory_bomb_is_refused() {
+    let r = run(&["python3", "-c", "bytearray(500 * 1024 * 1024)"]);
+    assert_eq!(r.reason, ExitReason::Exited(1));
+    assert!(text(&r.stderr).contains("MemoryError"));
+}
+
+#[test]
+fn cpu_spin_is_killed() {
+    let r = sh("while :; do :; done");
+    // On a busy machine the wall clock can win the race
+    assert!(
+        matches!(r.reason, ExitReason::Exited(152) | ExitReason::Timeout),
+        "{:?}", r.reason
+    );
+}
+
+#[test]
+fn big_file_is_stopped() {
+    let r = sh("head -c 20000000 /dev/zero > /tmp/big");
+    assert_eq!(r.reason, ExitReason::Exited(153));
+}
+
+// ---- Step 4: output and time ----
+
+#[test]
+fn stdout_flood_is_bounded() {
+    let r = run(&["yes"]);
+    assert_ne!(r.reason, ExitReason::Exited(0));
+    assert_eq!(r.stdout.len(), 1024 * 1024);
+    assert!(r.stdout_total > r.stdout.len() as u64);
+}
+
+#[test]
+fn sleeper_times_out() {
+    let r = sh("trap '' TERM INT HUP; echo before; sleep 9999");
+    assert_eq!(r.reason, ExitReason::Timeout);
+    assert_eq!(text(&r.stdout), "before\n");
+    assert!(r.duration < Duration::from_secs(7), "{:?}", r.duration);
+}
+
+#[test]
+fn background_process_does_not_delay_us() {
+    let r = sh("sleep 9999 & echo done");
+    assert_eq!(r.reason, ExitReason::Exited(0));
+    assert!(r.duration < Duration::from_secs(4), "{:?}", r.duration);
+}
+
+// ---- Step 5: the new hole ----
+
+#[test]
+fn open_fds_do_not_leak() {
+    let file = File::open("/etc/passwd").unwrap();
+    // dup() returns a copy WITHOUT close-on-exec, like a careless C library
+    let fd = unsafe { libc::dup(file.as_raw_fd()) };
+    assert!(fd >= 0);
+
+    let r = sh(&format!("cat /proc/self/fd/{fd}"));
+
+    unsafe { libc::close(fd) };
+    assert!(!text(&r.stdout).contains("root:"), "host file leaked into the sandbox");
+}
+
+
+#[test]
+#[ignore = "needs cgroup limits (M3)"]
+fn memory_is_capped_for_the_whole_sandbox() {
+    let r = run(&["python3", "-c", "\
+import subprocess, sys
+child = 'x = bytearray(100 * 1024 * 1024); import time; time.sleep(1)'
+ps = [subprocess.Popen([sys.executable, '-c', child]) for _ in range(4)]
+sys.exit(any([p.wait() for p in ps]))"]);
+    assert_ne!(r.reason, ExitReason::Exited(0), "400 MB was allowed");
+}
