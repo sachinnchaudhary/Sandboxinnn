@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use std::path::Path;  
 use std::fs::File; 
 
+use crate::security;  
 use crate::types::*;  
 use crate::cgroup::Cgroup;  
 
@@ -48,10 +49,17 @@ fn hide_inherited_fds() -> io::Result<()> {
     Ok(())
 }
 
+fn keep_fd(file: &File) -> io::Result<()> {  
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) }!= 0 { 
+        return Err(io::Error::last_os_error());  
+    }
+    Ok(())
+ }
 
-fn bwrap_command(argv: &[String], workspace: &Path) -> Command {  
+fn bwrap_command(argv: &[String], workspace: &Path, filter: &File) -> Command {  
     let mut cmd = Command::new("/usr/bin/bwrap");  
-    cmd 
+    cmd  
+        .arg("--seccomp").arg(filter.as_raw_fd().to_string())
         .args(["--unshare-user", "--unshare-pid", "--unshare-net"])
         .args(["--unshare-ipc", "--unshare-uts", "--unshare-cgroup"])
         .args(["--ro-bind", "/usr", "/usr"])
@@ -164,8 +172,9 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "argv is empty"));  
     }
     let start = Instant::now();  
-     
-    let mut cmd = bwrap_command(&req.argv, workspace);  
+    
+    let filter = security::filter_file()?;  
+    let mut cmd = bwrap_command(&req.argv, workspace, &filter);  
 
     let cgroup = Cgroup::create()?;  
     let procs = cgroup.procs()?;  
@@ -173,6 +182,7 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
         cmd.pre_exec(move || join_cgroup(&procs)); 
         cmd.pre_exec(apply_rlimits); 
         cmd.pre_exec(hide_inherited_fds); 
+        cmd.pre_exec(move || keep_fd(&filter));  
     }
 
     let mut child = cmd
@@ -201,6 +211,7 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
         ExitReason::PidsMax
     } else {  
         match (status.code(), status.signal()) {  
+            (Some(159), _ ) => ExitReason::Seccomp,  
             (Some(c), _) => ExitReason::Exited(c),  
             (None, Some(s)) => ExitReason::Signaled(s),  
             _ => unreachable!(),  

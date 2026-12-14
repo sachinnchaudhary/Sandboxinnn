@@ -214,3 +214,46 @@ fn fork_bomb_is_contained() {
     assert!(r.usage.forks_denied > 0, "{:?}", r.usage);
     assert!(r.duration < Duration::from_secs(7), "{:?}", r.duration);
 }
+
+// ---- M4: system calls ----
+
+fn raw_syscall(number: i64, arg: u64) -> ExecReceipt {
+    let code = format!("import ctypes; print(ctypes.CDLL(None).syscall({number}, {arg}, 0, 0, 0, 0))");
+    run(&["python3", "-c", &code])
+}
+
+#[test]
+fn new_namespaces_are_blocked() {
+    assert_eq!(run(&["unshare", "--user", "id"]).reason, ExitReason::Seccomp);
+    let flags = (libc::CLONE_NEWUSER | libc::SIGCHLD) as u64;
+    assert_eq!(raw_syscall(libc::SYS_clone, flags).reason, ExitReason::Seccomp);
+}
+
+#[test]
+fn dangerous_syscalls_are_blocked() {
+    for call in [libc::SYS_mount, libc::SYS_ptrace, libc::SYS_bpf, libc::SYS_keyctl,
+                 libc::SYS_io_uring_setup, libc::SYS_perf_event_open, libc::SYS_userfaultfd] {
+        assert_eq!(raw_syscall(call, 0).reason, ExitReason::Seccomp, "syscall {call}");
+    }
+}
+
+#[test]
+fn unusual_sockets_are_refused() {
+    for family in [libc::AF_VSOCK, libc::AF_ALG, libc::AF_NETLINK, libc::AF_PACKET] {
+        let r = run(&["python3", "-c", &format!("import socket; socket.socket({family}, socket.SOCK_RAW)")]);
+        assert!(text(&r.stderr).contains("Address family not supported"), "{family}: {}", text(&r.stderr));
+    }
+}
+
+#[test]
+fn normal_programs_still_work() {
+    let r = run(&["python3", "-c", "\
+import asyncio, subprocess, tempfile, threading
+t = threading.Thread(target=lambda: print('thread')); t.start(); t.join()
+print(subprocess.run(['sort'], input=b'b\\na\\n', capture_output=True).stdout)
+asyncio.run(asyncio.sleep(0.01))
+tempfile.TemporaryFile().write(b'x')"]);
+    assert_eq!(r.reason, ExitReason::Exited(0), "{}", text(&r.stderr));
+    let r = sh("ls -l / | sort | head -3 && cp hello.txt b && mv b c && rm c && date");
+    assert_eq!(r.reason, ExitReason::Exited(0), "{}", text(&r.stderr));
+}

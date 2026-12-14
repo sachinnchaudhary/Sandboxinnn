@@ -13,6 +13,7 @@ pub enum ExitReason {
     Timeout, 
     Oom, 
     PidsMax,
+    Seccomp,  
 }
 
 #[derive(Debug)]  
