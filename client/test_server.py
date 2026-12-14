@@ -15,10 +15,10 @@ from sandboxinn import Client, SandboxError
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def start_server(path):
+def start_server(path, *cargo_args):
     # cargo replaces itself with the server, so server.pid is the real server
     server = subprocess.Popen(
-        ["cargo", "run", "-q", "--", "serve", path], cwd=PROJECT,
+        ["cargo", "run", "-q", *cargo_args, "--", "serve", path], cwd=PROJECT,
         stderr=subprocess.PIPE, text=True, start_new_session=True)
     for line in server.stderr:
         if line == "ready\n":

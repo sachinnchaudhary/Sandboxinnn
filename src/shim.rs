@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Error, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, exit};
@@ -54,7 +54,7 @@ fn outside(report: &mut File, workspace: &str, argv: &[String]) -> io::Result<In
         let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID
             | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS | libc::CLONE_NEWCGROUP;
         check("unshare", libc::unshare(flags))?;
-        die_with_parent()?;
+        die_with_engine(report)?;
 
         // Inside we are user 1000; outside still the same user as before
         fs::write("/proc/self/setgroups", "deny")?;
@@ -75,7 +75,7 @@ fn outside(report: &mut File, workspace: &str, argv: &[String]) -> io::Result<In
 
 // Process 2 of 3: PID 1. Builds the jail, starts the command, reports how it ended.
 fn init_process(report: &mut File, workspace: &str, argv: &[String]) -> io::Result<Infallible> {
-    die_with_parent()?;
+    die_with_engine(report)?;
     loopback_up()?;
     let name = "sandbox";
     // SAFETY: pointer and length belong to the same string.
@@ -119,9 +119,17 @@ fn run_command(argv: &[String]) -> ! {
     exit(127)
 }
 
-fn die_with_parent() -> io::Result<()> {
-    // SAFETY: plain syscall.
-    check("pdeathsig", unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) })?;
+fn die_with_engine(report: &File) -> io::Result<()> {
+    // SAFETY: plain syscalls; `pipe` is one valid pollfd.
+    unsafe {
+        check("pdeathsig", libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))?;
+        // It only fires for deaths from now on. Already dead? Then nobody reads the report pipe.
+        let mut pipe = libc::pollfd { fd: report.as_raw_fd(), events: 0, revents: 0 };
+        check("poll", libc::poll(&mut pipe, 1, 0))?;
+        if pipe.revents & libc::POLLERR != 0 {
+            exit(1)
+        }
+    }
     Ok(())
 }
 

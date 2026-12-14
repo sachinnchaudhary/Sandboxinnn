@@ -10,9 +10,10 @@ use crate::snapshot;
 use crate::types::Usage; 
 
 
-const LIMITS: [(&str, &str); 4] = [  
+const LIMITS: [(&str, &str); 5] = [  
     ("memory.max", "268435456"),   
     ("memory.swap.max", "0"),
+    ("memory.oom.group", "1"),  
     ("pids.max", "64"),            
     ("cpu.max", "100000 100000"),
 ];
@@ -67,9 +68,13 @@ impl Cgroup {
     }
 
     pub fn kill(&self) -> io::Result<()> {  
-        fs::write(self.dir.join("cgroup.kill"), "1") 
+        fs::write(self.dir.join("cgroup.kill"), "1")?;  
+        for file in ["memory.max", "cpu.max"] {  
+            fs::write(self.dir.join(file), "max")?;   
+        } 
+        Ok(())
     }
-
+    
     pub fn usage(&self) -> io::Result<Usage> {  
         Ok(Usage {  
             memory_peak: self.read("memory.peak")?.trim().parse().unwrap_or(0),  
