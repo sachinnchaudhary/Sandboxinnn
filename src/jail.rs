@@ -1,12 +1,11 @@
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};    
-use std::os::unix::process::{CommandExt, ExitStatusExt};  
-use std::process::{Child, Command, Stdio};  
-use std::time::{Duration, Instant};  
-use std::path::Path;  
-use std::fs::File; 
-
-use crate::security;  
+use std::io::{self, PipeReader, Read};
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use crate::shim;          
 use crate::types::*;  
 use crate::cgroup::Cgroup;  
 
@@ -49,38 +48,34 @@ fn hide_inherited_fds() -> io::Result<()> {
     Ok(())
 }
 
-fn keep_fd(file: &File) -> io::Result<()> {  
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) }!= 0 { 
-        return Err(io::Error::last_os_error());  
+fn keep_fd(fd: &impl AsRawFd) -> io::Result<()> {  
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
- }
-
-fn bwrap_command(argv: &[String], workspace: &Path, filter: &File) -> Command {  
-    let mut cmd = Command::new("/usr/bin/bwrap");  
-    cmd  
-        .arg("--seccomp").arg(filter.as_raw_fd().to_string())
-        .args(["--unshare-user", "--unshare-pid", "--unshare-net"])
-        .args(["--unshare-ipc", "--unshare-uts", "--unshare-cgroup"])
-        .args(["--ro-bind", "/usr", "/usr"])
-        .args(["--symlink", "usr/bin", "/bin"])     // Ubuntu's /bin is a link into /usr
-        .args(["--symlink", "usr/lib", "/lib"])
-        .args(["--symlink", "usr/lib64", "/lib64"]) // the dynamic loader lives here
-        .args(["--proc", "/proc"])                  // fresh /proc for the new PID namespace
-        .args(["--dev", "/dev"])                    // minimal: null, zero, urandom...
-        .args(["--size", "33554432", "--tmpfs", "/tmp"])          // /tmp capped at 32 MB
-        .arg("--bind").arg(workspace).arg("/work")
-        .args(["--chdir", "/work"])
-        .args(["--uid", "1000", "--gid", "1000", "--cap-drop", "ALL"])
-        // Don't leak host environment variables (API keys!)
-        .args(["--clearenv", "--setenv", "PATH", "/usr/bin"])
-        .args(["--hostname", "sandbox"])
-        .args(["--new-session"])                    // detach from your terminal
-        .args(["--die-with-parent"])                // no orphans if we get killed
-        .arg("--")                                  // the rest is the command, not flags
-        .args(argv);
-    cmd  
 }
+
+fn shim_path() -> io::Result<PathBuf> {  
+    std::env::current_exe()?  
+    .ancestors()
+    .skip(1) 
+    .map(|dir| dir.join("sandboxinn"))
+    .find(|path| path.is_file())
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sandboxinn binary not found: run cargo build"))
+}
+
+fn read_report(mut pipe: PipeReader) -> io::Result<ExitStatus> {  
+    let mut report = Vec::new();  
+    pipe.read_to_end(&mut report)?;  
+    match report.split_first() { 
+        Some((&shim::FINISHED, status)) if status.len() == 4 => {
+            let status = i32::from_ne_bytes(status.try_into().expect("4 bytes"));
+            Ok(ExitStatus::from_raw(status))
+        }
+        Some((&shim::FAILED, message)) => Err(io::Error::other(String::from_utf8_lossy(message))),
+        _ => Err(io::Error::other("the shim died without a report")),
+    }
+}  
 
 const MAX_OUTPUT: usize = 1024 * 1024;  
 const WALL_LIMITS: Duration = Duration::from_secs(5);  
@@ -173,8 +168,14 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
     }
     let start = Instant::now();  
     
-    let filter = security::filter_file()?;  
-    let mut cmd = bwrap_command(&req.argv, workspace, &filter);  
+    let (report, report_writer) = io::pipe()?;  
+    let mut cmd = Command::new(shim_path()?);  
+    
+    cmd.arg("--shim")
+    .arg(report_writer.as_raw_fd().to_string())
+    .arg(workspace) 
+    .args(&req.argv)
+    .env_clear();  
 
     let cgroup = Cgroup::create()?;  
     let procs = cgroup.procs()?;  
@@ -182,7 +183,7 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
         cmd.pre_exec(move || join_cgroup(&procs)); 
         cmd.pre_exec(apply_rlimits); 
         cmd.pre_exec(hide_inherited_fds); 
-        cmd.pre_exec(move || keep_fd(&filter));  
+        cmd.pre_exec(move || keep_fd(&report_writer));  
     }
 
     let mut child = cmd
@@ -190,6 +191,8 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
     .stdout(Stdio::piped())  
     .stderr(Stdio::piped()) 
     .spawn()?;  
+
+    drop(cmd);  
 
     let mut out = Capture::new(child.stdout.take().expect("stdout is piped"));  
     let mut err = Capture::new(child.stderr.take().expect("stderr is piped"));  
@@ -199,7 +202,7 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
     if !matches!(result, Ok(false)) {  
         cgroup.kill()?;  
     }
-    let status = child.wait()?;
+    child.wait()?;
     let timed_out = result?;
     let usage = cgroup.usage()?;  
 
@@ -210,12 +213,13 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
     } else if usage.forks_denied > 0 {  
         ExitReason::PidsMax
     } else {  
-        match (status.code(), status.signal()) {  
-            (Some(159), _ ) => ExitReason::Seccomp,  
-            (Some(c), _) => ExitReason::Exited(c),  
-            (None, Some(s)) => ExitReason::Signaled(s),  
-            _ => unreachable!(),  
-        }
+       let status = read_report(report)?;  
+       match(status.code(), status.signal()) {  
+        (Some(c), _) => ExitReason::Exited(c),  
+        (_, Some(libc::SIGSYS)) => ExitReason::Seccomp,  
+        (_, Some(s)) => ExitReason::Signaled(s),  
+        _ => unreachable!(), 
+       }
     };
   
     Ok(ExecReceipt {reason, stdout: out.kept, stderr: err.kept, stdout_total: out.total, stderr_total: err.total, duration: start.elapsed(), usage }) 

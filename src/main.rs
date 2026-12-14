@@ -2,7 +2,10 @@ use std::path::Path;
 use sandboxinn::{jail, snapshot::Workspace, types::ExecRequest};
 
 fn main() {  
-    let argv: Vec<String> = std::env::args().skip(1).collect();  
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|a| a == "--shim") {  
+        sandboxinn::shim::main(&argv[1..]);   
+    }  
     let result = Workspace::create(Path::new("base"))
     .and_then(|ws| jail::run(&ExecRequest { argv }, &ws.path()));
     match result { 

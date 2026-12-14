@@ -1,7 +1,6 @@
-use std::fs::File;
-use std::io::{self, Seek, Write};
+use std::io;
 use std::mem::offset_of;
-use std::os::fd::FromRawFd;
+
 
 // System call numbers differ per CPU type
 #[cfg(not(target_arch = "x86_64"))]
@@ -132,24 +131,18 @@ fn build_filter() -> Vec<Insn> {
     p
 }
 
-// The compiled filter in an in-memory file, for bwrap --seccomp <fd>.
-// New for each run: bwrap reads it to the end, which moves the file position.
-pub fn filter_file() -> io::Result<File> {
-    let mut bytes = Vec::new();
-    for i in build_filter() {
-        // Same 8-byte layout as the kernel's struct sock_filter
-        bytes.extend((i.code as u16).to_ne_bytes());
-        bytes.extend([i.jt, i.jf]);
-        bytes.extend(i.k.to_ne_bytes());
-    }
-    // SAFETY: the name is a valid C string.
-    let fd = unsafe { libc::memfd_create(c"seccomp".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
+// Filter the calling process and everything it starts, for ever.
+pub fn install_filter() -> io::Result<()> {  
+    let mut code: Vec<libc::sock_filter> = build_filter()  
+    .iter()  
+    .map(|i| libc::sock_filter { code: i.code as u16, jt: i.jt, jf: i.jf, k: i.k })
+    .collect();
+    
+    let program = libc::sock_fprog { len: code.len() as u16, filter: code.as_mut_ptr() };  
+    let rc = unsafe { libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, 0, &program) };
+    if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the kernel just gave us this fd and nobody else owns it.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(&bytes)?;
-    file.rewind()?;
-    Ok(file)
+    Ok(())
 }
+

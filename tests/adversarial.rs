@@ -84,7 +84,7 @@ fn cpu_spin_is_killed() {
     let r = sh("while :; do :; done");
     // On a busy machine the wall clock can win the race
     assert!(
-        matches!(r.reason, ExitReason::Exited(152) | ExitReason::Timeout),
+        matches!(r.reason, ExitReason::Signaled(libc::SIGXCPU) | ExitReason::Timeout),
         "{:?}", r.reason
     );
 }
@@ -255,5 +255,68 @@ asyncio.run(asyncio.sleep(0.01))
 tempfile.TemporaryFile().write(b'x')"]);
     assert_eq!(r.reason, ExitReason::Exited(0), "{}", text(&r.stderr));
     let r = sh("ls -l / | sort | head -3 && cp hello.txt b && mv b c && rm c && date");
+    assert_eq!(r.reason, ExitReason::Exited(0), "{}", text(&r.stderr));
+}
+
+// ---- M4: our own shim ----
+
+#[test]
+fn signals_are_reported_exactly() {
+    assert_eq!(sh("kill -9 $$").reason, ExitReason::Signaled(9));
+    assert_eq!(sh("kill -SEGV $$").reason, ExitReason::Signaled(11));
+    assert_eq!(sh("exit 137").reason, ExitReason::Exited(137));
+    assert_eq!(sh("exit 159").reason, ExitReason::Exited(159)); // not Seccomp
+}
+
+#[test]
+fn broken_setup_is_an_error_not_an_exit_code() {
+    let argv = vec!["true".to_string()];
+    let e = jail::run(&ExecRequest { argv }, Path::new("/does/not/exist")).unwrap_err();
+    assert!(e.to_string().contains("mount /does/not/exist"), "{e}");
+}
+
+#[test]
+fn missing_command_is_127() {
+    let r = run(&["no-such-command"]);
+    assert_eq!(r.reason, ExitReason::Exited(127));
+    assert!(text(&r.stderr).contains("No such file"), "{}", text(&r.stderr));
+}
+
+#[test]
+fn pid_1_is_protected() {
+    for attack in ["echo x > /proc/1/mem", "echo x > /proc/1/fd/1", "cat /proc/1/environ"] {
+        let r = sh(attack);
+        assert!(text(&r.stderr).contains("Permission denied"), "{attack}: {}", text(&r.stderr));
+    }
+    let r = sh("kill -9 1; echo alive");
+    assert_eq!(text(&r.stdout), "alive\n");
+}
+
+#[test]
+fn no_privileges_are_left() {
+    let r = sh("grep -E '^(Cap|NoNewPrivs|Seccomp:)' /proc/self/status");
+    let status = text(&r.stdout);
+    for line in status.lines().filter(|l| l.starts_with("Cap")) {
+        assert!(line.ends_with("0000000000000000"), "{line}");
+    }
+    assert!(status.contains("NoNewPrivs:\t1"), "{status}");
+    assert!(status.contains("Seccomp:\t2"), "{status}");
+}
+
+#[test]
+fn root_is_read_only_and_old_root_is_gone() {
+    let r = sh("touch /pwned");
+    assert!(text(&r.stderr).contains("Read-only file system"), "{}", text(&r.stderr));
+    let r = sh("cut -d' ' -f5 /proc/self/mountinfo | grep -E '^/(home|mnt|etc)'");
+    assert_eq!(text(&r.stdout), "");
+}
+
+#[test]
+fn loopback_and_shared_memory_work() {
+    let r = run(&["python3", "-c", "\
+import socket, multiprocessing
+s = socket.create_server(('127.0.0.1', 0)); socket.create_connection(s.getsockname())
+multiprocessing.Lock()
+open('/dev/null', 'w').write('x'); assert len(open('/dev/urandom', 'rb').read(4)) == 4"]);
     assert_eq!(r.reason, ExitReason::Exited(0), "{}", text(&r.stderr));
 }
