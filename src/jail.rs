@@ -4,8 +4,10 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};  
 use std::time::{Duration, Instant};  
 use std::path::Path;  
+use std::fs::File; 
 
 use crate::types::*;  
+use crate::cgroup::Cgroup;  
 
 const MB: u64 = 1024 * 1024;
 
@@ -24,6 +26,14 @@ fn apply_rlimits() -> io::Result<()> {
         if unsafe {libc::setrlimit(resource, &lim) } != 0 {  
             return Err(io::Error::last_os_error());  
         }
+    }
+    Ok(())
+}
+
+fn join_cgroup(procs: &File) -> io::Result<()> {  
+   let rc = unsafe { libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) };
+    if rc != 1 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -156,7 +166,11 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
     let start = Instant::now();  
      
     let mut cmd = bwrap_command(&req.argv, workspace);  
+
+    let cgroup = Cgroup::create()?;  
+    let procs = cgroup.procs()?;  
     unsafe { 
+        cmd.pre_exec(move || join_cgroup(&procs)); 
         cmd.pre_exec(apply_rlimits); 
         cmd.pre_exec(hide_inherited_fds); 
     }
@@ -173,13 +187,18 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
     let result = supervise(&child, &mut out, &mut err, start + WALL_LIMITS);  
 
     if !matches!(result, Ok(false)) {  
-        child.kill()?;  
+        cgroup.kill()?;  
     }
-    let status = child.wait()?;  
-    let timed_out = result?;  
+    let status = child.wait()?;
+    let timed_out = result?;
+    let usage = cgroup.usage()?;  
 
     let reason = if timed_out {  
         ExitReason::Timeout
+    } else if usage.oom_kills > 0 {  
+        ExitReason::Oom
+    } else if usage.forks_denied > 0 {  
+        ExitReason::PidsMax
     } else {  
         match (status.code(), status.signal()) {  
             (Some(c), _) => ExitReason::Exited(c),  
@@ -188,5 +207,5 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
         }
     };
   
-    Ok(ExecReceipt {reason, stdout: out.kept, stderr: err.kept, stdout_total: out.total, stderr_total: err.total, duration: start.elapsed() }) 
+    Ok(ExecReceipt {reason, stdout: out.kept, stderr: err.kept, stdout_total: out.total, stderr_total: err.total, duration: start.elapsed(), usage }) 
 }

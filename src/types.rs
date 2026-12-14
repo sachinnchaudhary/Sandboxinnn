@@ -10,7 +10,9 @@ pub struct ExecRequest {
 pub enum ExitReason {  
     Exited(i32),
     Signaled(i32),
-    Timeout,   
+    Timeout, 
+    Oom, 
+    PidsMax,
 }
 
 #[derive(Debug)]  
@@ -21,5 +23,16 @@ pub struct ExecReceipt {
     pub stdout_total: u64,
     pub stderr_total: u64,   
     pub duration: Duration,  
+    pub usage: Usage,
 }
+
+#[derive(Debug)]  
+pub struct Usage {  
+    pub memory_peak: u64,  
+    pub cpu_time: Duration,  
+    pub oom_kills: u64,  
+    pub forks_denied: u64,   
+}
+
+
 

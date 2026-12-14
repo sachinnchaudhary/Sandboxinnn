@@ -8,6 +8,7 @@ fn main() {
     match result { 
         Ok(r) => {  
             println!("{:?} in {:?}", r.reason, r.duration);
+            println!("{:?}", r.usage);
             show("stdout", &r.stdout, r.stdout_total);
             show("stderr", &r.stderr, r.stderr_total);
         }

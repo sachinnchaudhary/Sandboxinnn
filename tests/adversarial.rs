@@ -137,14 +137,13 @@ fn open_fds_do_not_leak() {
 
 
 #[test]
-#[ignore = "needs cgroup limits (M3)"]
 fn memory_is_capped_for_the_whole_sandbox() {
     let r = run(&["python3", "-c", "\
 import subprocess, sys
 child = 'x = bytearray(100 * 1024 * 1024); import time; time.sleep(1)'
 ps = [subprocess.Popen([sys.executable, '-c', child]) for _ in range(4)]
 sys.exit(any([p.wait() for p in ps]))"]);
-    assert_ne!(r.reason, ExitReason::Exited(0), "400 MB was allowed");
+    assert_eq!(r.reason, ExitReason::Oom, "400 MB was allowed");
 }
 
 fn workspace() -> Workspace {
@@ -188,4 +187,30 @@ fn dropped_workspace_leaves_nothing() {
     assert!(path.exists());
     drop(ws);
     assert!(!path.parent().unwrap().exists());
+}
+
+#[test]
+fn hidden_oom_is_still_reported() {
+    // The script ends with "exit 0", but the receipt tells the truth
+    let r = sh("python3 -c 'import os; [os.fork() for _ in range(2)]; x = bytearray(100 * 1024 * 1024); import time; time.sleep(1)'; exit 0");
+    assert_eq!(r.reason, ExitReason::Oom);
+    assert!(r.usage.memory_peak <= 256 * 1024 * 1024);
+}
+
+#[test]
+fn process_count_is_capped() {
+    let r = run(&["python3", "-c", "\
+import os, time
+for _ in range(200):
+    if os.fork() == 0:
+        time.sleep(60)"]);
+    assert_eq!(r.reason, ExitReason::PidsMax);
+    assert!(text(&r.stderr).contains("BlockingIOError"), "{}", text(&r.stderr));
+}
+
+#[test]
+fn fork_bomb_is_contained() {
+    let r = sh("b() { b | b & }; b; while :; do :; done");
+    assert!(r.usage.forks_denied > 0, "{:?}", r.usage);
+    assert!(r.duration < Duration::from_secs(7), "{:?}", r.duration);
 }

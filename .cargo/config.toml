@@ -1,2 +1,6 @@
 [target.'cfg(target_os = "linux")']
-runner = ["unshare", "--user", "--map-root-user", "--mount"]
+runner = [  
+    "systemd-run", "--user", "--scope", "-q", "-p", "Delegate=yes",  
+    "unshare", "--user", "--map-root-user", "--mount",  
+]
+

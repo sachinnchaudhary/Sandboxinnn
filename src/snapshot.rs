@@ -78,3 +78,19 @@ fn unmount(target: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+pub(crate) fn remove_stale() -> io::Result<()> {  
+    for entry in fs::read_dir(std::env::temp_dir())? {  
+        let entry = entry?;  
+        let name = entry.file_name();  
+        let pid = name.to_str()
+           .and_then(|n| n.strip_prefix("sandboxinn-")) 
+           .and_then(|n| n.split('-').next())
+           .and_then(|p| p.parse::<u32>().ok());
+        if let Some(pid) = pid && !Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = fs::remove_dir(entry.path());
+    }
+  }
+Ok(())
+}
+
