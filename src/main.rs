@@ -1,8 +1,11 @@
-use sandboxinn::{jail, types::ExecRequest};   
-  
+use std::path::Path;  
+use sandboxinn::{jail, snapshot::Workspace, types::ExecRequest};
+
 fn main() {  
     let argv: Vec<String> = std::env::args().skip(1).collect();  
-    match jail::run(&ExecRequest {argv }) { 
+    let result = Workspace::create(Path::new("base"))
+    .and_then(|ws| jail::run(&ExecRequest { argv }, &ws.path()));
+    match result { 
         Ok(r) => {  
             println!("{:?} in {:?}", r.reason, r.duration);
             show("stdout", &r.stdout, r.stdout_total);

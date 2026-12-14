@@ -1,13 +1,14 @@
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
-
+use std::path::Path; 
+use sandboxinn::snapshot::Workspace;
 use sandboxinn::jail;
 use sandboxinn::types::{ExecReceipt, ExecRequest, ExitReason};
 
 fn run(argv: &[&str]) -> ExecReceipt {
     let argv = argv.iter().map(|s| s.to_string()).collect();
-    jail::run(&ExecRequest { argv }).expect("sandbox failed to start")
+    jail::run(&ExecRequest { argv }, &workspace().path()).expect("sandbox failed to start")
 }
 
 fn sh(script: &str) -> ExecReceipt {
@@ -30,7 +31,7 @@ fn normal_command_works() {
 
 #[test]
 fn empty_argv_is_an_error() {
-    assert!(jail::run(&ExecRequest { argv: vec![] }).is_err());
+    assert!(jail::run(&ExecRequest { argv: vec![] }, &workspace().path()).is_err());
 }
 
 // ---- Step 2: isolation ----
@@ -38,7 +39,7 @@ fn empty_argv_is_an_error() {
 #[test]
 fn host_files_are_invisible() {
     let r = sh("ls /");
-    assert_eq!(text(&r.stdout), "bin\ndev\nlib\nlib64\nproc\ntmp\nusr\n");
+    assert_eq!(text(&r.stdout), "bin\ndev\nlib\nlib64\nproc\ntmp\nusr\nwork\n");
 }
 
 #[test]
@@ -144,4 +145,47 @@ child = 'x = bytearray(100 * 1024 * 1024); import time; time.sleep(1)'
 ps = [subprocess.Popen([sys.executable, '-c', child]) for _ in range(4)]
 sys.exit(any([p.wait() for p in ps]))"]);
     assert_ne!(r.reason, ExitReason::Exited(0), "400 MB was allowed");
+}
+
+fn workspace() -> Workspace {
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/base");
+    Workspace::create(Path::new(base)).expect("workspace")
+}
+
+fn sh_in(ws: &Workspace, script: &str) -> ExecReceipt {
+    let argv = ["sh", "-c", script].map(String::from).to_vec();
+    jail::run(&ExecRequest { argv }, &ws.path()).expect("sandbox failed to start")
+}
+
+#[test]
+fn writes_never_reach_the_base() {
+    let ws = workspace();
+    let r = sh_in(&ws, "echo hacked > hello.txt; cat hello.txt");
+    assert_eq!(text(&r.stdout), "hacked\n");
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/base/hello.txt");
+    assert_eq!(std::fs::read_to_string(base).unwrap(), "from the base\n");
+}
+
+#[test]
+fn state_stays_in_its_own_workspace() {
+    let (a, b) = (workspace(), workspace());
+    sh_in(&a, "echo secret > note");
+    assert_eq!(text(&sh_in(&a, "cat note").stdout), "secret\n");
+    assert_ne!(sh_in(&b, "cat note").reason, ExitReason::Exited(0));
+}
+
+#[test]
+fn disk_bomb_hits_the_cap() {
+    let r = sh("for i in 1 2 3 4 5 6; do head -c 15000000 /dev/zero > f$i || exit 1; done");
+    assert_eq!(r.reason, ExitReason::Exited(1));
+    assert!(text(&r.stderr).contains("No space left on device"), "{}", text(&r.stderr));
+}
+
+#[test]
+fn dropped_workspace_leaves_nothing() {
+    let ws = workspace();
+    let path = ws.path();
+    assert!(path.exists());
+    drop(ws);
+    assert!(!path.parent().unwrap().exists());
 }

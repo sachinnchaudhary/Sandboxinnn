@@ -3,6 +3,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};  
 use std::process::{Child, Command, Stdio};  
 use std::time::{Duration, Instant};  
+use std::path::Path;  
+
 use crate::types::*;  
 
 const MB: u64 = 1024 * 1024;
@@ -37,7 +39,7 @@ fn hide_inherited_fds() -> io::Result<()> {
 }
 
 
-fn bwrap_command(argv: &[String]) -> Command {  
+fn bwrap_command(argv: &[String], workspace: &Path) -> Command {  
     let mut cmd = Command::new("/usr/bin/bwrap");  
     cmd 
         .args(["--unshare-user", "--unshare-pid", "--unshare-net"])
@@ -48,8 +50,10 @@ fn bwrap_command(argv: &[String]) -> Command {
         .args(["--symlink", "usr/lib64", "/lib64"]) // the dynamic loader lives here
         .args(["--proc", "/proc"])                  // fresh /proc for the new PID namespace
         .args(["--dev", "/dev"])                    // minimal: null, zero, urandom...
-        .args(["--tmpfs", "/tmp"])                  // writable, in RAM, gone afterwards
-        .args(["--chdir", "/tmp"])
+        .args(["--size", "33554432", "--tmpfs", "/tmp"])          // /tmp capped at 32 MB
+        .arg("--bind").arg(workspace).arg("/work")
+        .args(["--chdir", "/work"])
+        .args(["--uid", "1000", "--gid", "1000", "--cap-drop", "ALL"])
         // Don't leak host environment variables (API keys!)
         .args(["--clearenv", "--setenv", "PATH", "/usr/bin"])
         .args(["--hostname", "sandbox"])
@@ -145,13 +149,13 @@ deadline: Instant,
 
 
 
-pub fn run(req: &ExecRequest) -> io::Result<ExecReceipt> {  
+pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {  
     if req.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "argv is empty"));  
     }
     let start = Instant::now();  
      
-    let mut cmd = bwrap_command(&req.argv);  
+    let mut cmd = bwrap_command(&req.argv, workspace);  
     unsafe { 
         cmd.pre_exec(apply_rlimits); 
         cmd.pre_exec(hide_inherited_fds); 
