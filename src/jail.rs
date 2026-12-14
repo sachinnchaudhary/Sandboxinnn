@@ -175,7 +175,8 @@ pub fn run(req: &ExecRequest, workspace: &Path) -> io::Result<ExecReceipt> {
     .arg(report_writer.as_raw_fd().to_string())
     .arg(workspace) 
     .args(&req.argv)
-    .env_clear();  
+    .env_clear() 
+    .process_group(0); 
 
     let cgroup = Cgroup::create()?;  
     let procs = cgroup.procs()?;  

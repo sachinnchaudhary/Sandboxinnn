@@ -1,12 +1,15 @@
 use std::time::Duration;  
+use serde::{Deserialize, Serialize};    
 
-#[derive(Debug)]  
+#[derive(Debug, Deserialize)]  
+#[serde(deny_unknown_fields)] 
 pub struct ExecRequest {   
     pub argv: Vec<String>,  
 }
 
 
-#[derive(Debug, PartialEq)] 
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "code", rename_all = "snake_case")] 
 pub enum ExitReason {  
     Exited(i32),
     Signaled(i32),
