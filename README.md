@@ -1,6 +1,4 @@
-# sandboxinn
-
-A Linux sandbox engine written from scratch in Rust. It runs untrusted commands with strict limits and tells you exactly how each one ended.
+sandboxinn is a Linux sandbox engine written in rust. goal is to make it production grade all done on my laptop. 
 
 There is no Docker and no bubblewrap underneath: sandboxinn sets up the namespaces, mounts, cgroups and system call filter itself.
 
@@ -15,17 +13,6 @@ with box.session() as s:                                      # files are kept b
     s.run("sh", "-c", "echo hello > note")
     print(s.run("cat", "note").stdout)                        # b'hello\n'
 ```
-
-> **Status:** a learning project. It has not had an outside security review. Every sandbox shares the host's kernel, so a kernel bug could let code escape. Don't use it as your only protection against hostile users.
-
-## Requirements
-
-- Linux on x86_64, kernel 5.19 or newer, with cgroup v2 and unprivileged user namespaces
-- A systemd user session (`systemd-run --user` must work)
-- Rust 1.88 or newer
-- Python 3.10 or newer for the client, which uses only the standard library
-
-Developed on Ubuntu under WSL 2.
 
 ## Quick start
 
@@ -111,15 +98,6 @@ curl --unix-socket $XDG_RUNTIME_DIR/sandboxinn.sock http://localhost/exec \
 
 A command that fails is still a `200`. `400` and `422` mean a bad request, `404` an unknown session, `500` that the sandbox itself failed, and `503` that the server is full. It runs 4 commands at once, lets 32 wait, and keeps up to 16 sessions.
 
-## Tests
-
-```bash
-cargo test                       # attacks on a single sandbox
-python3 client/test_server.py    # the server and the client
-python3 client/chaos.py          # random attacks, hang-ups and server crashes, then a check for leaks
-```
-
-`chaos.py` prints its seed. Run `python3 client/chaos.py 30 <seed>` to repeat the same choices.
 
 ## Speed
 
